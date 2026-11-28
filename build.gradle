@@ -14,31 +14,21 @@
 
 // DON'T TOUCH THE BUILDSCRIPT[] BLOCK
 // its special, and it is only there to make ForgeGradle work correctly.
+// NOTE: ForgeGradle 2 has been replaced by NeoForge's ModDevGradle, so the buildscript {} block is now this plugins {}
+// block. All of these plugins resolve from the Gradle plugin portal.
 
-buildscript {
-    repositories {
-        mavenCentral()
-        jcenter()
-        maven {
-            url = "https://files.minecraftforge.net/maven"
-        }
-        maven {
-            name = "sonatype"
-            url = "https://oss.sonatype.org/content/repositories/snapshots/"
-        }
-        maven {
-            url "https://plugins.gradle.org/m2/"
-        }
-    }
-    dependencies {
-        classpath "net.minecraftforge.gradle:ForgeGradle:2.3-SNAPSHOT"
-        classpath "org.ajoberstar:grgit:2.2.1"
-    }
+plugins {
+    id 'java-library'
+    id 'maven-publish' // for uploading to a maven repo
+    id 'eclipse'
+    id 'idea'
+    id 'net.neoforged.moddev' version '2.0.95' // adds the neoforge dependency
+    id 'org.ajoberstar.grgit' version '5.2.2' apply false
 }
 
-apply plugin: "net.minecraftforge.gradle.forge" // adds the forge dependency
-apply plugin: 'maven' // for uploading to a maven repo
-apply plugin: 'maven-publish' // for uploading to a maven repo
+// apply plugin: 'maven' // for uploading to a maven repo
+// NOTE: the old 'maven' plugin was removed in Gradle 7: 'maven-publish' (above) replaces it, and uploadArchives is
+// recreated near the bottom of this file.
 if (!hasProperty("grgit")) {
     // As otherwise it logs a warning as grgit gets applied twice
     apply plugin: "org.ajoberstar.grgit"
@@ -65,69 +55,90 @@ if (System.getenv("BUILD_VARIANT") != null) {
 
 version = config.mod_version
 group= "com.mod-buildcraft"
-archivesBaseName = "buildcraft" // the name that all artifacts will use as a base. artifacts names follow this pattern: [baseName]-[appendix]-[version]-[classifier].[extension]
+base {
+    archivesName = "buildcraft" // the name that all artifacts will use as a base. artifacts names follow this pattern: [baseName]-[appendix]-[version]-[classifier].[extension]
+}
 
 ext.mcModInfo = new groovy.json.JsonSlurper().parse(file("buildcraft_resources/mcmod.info"))
 ext.priv = parseConfig(file('private.properties'))
 
-sourceCompatibility = JavaVersion.VERSION_1_8
-targetCompatibility = JavaVersion.VERSION_1_8
+// Minecraft 1.21.1 / NeoForge requires Java 21
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(21)
+}
 
 dependencies {
     // Testing
-    testCompile "junit:junit:4.12"
+    testImplementation "junit:junit:4.12"
 }
 
-minecraft {
-    version = config.mc_version + "-" + config.forge_version
-    runDir = "run"
+// ForgeGradle 2's minecraft { replace ... } has no ModDevGradle equivalent: the replacements are collected here and
+// applied to a copy of the sources just before compiling (see the "source token replacement" section below).
+ext.sourceReplacements = new LinkedHashMap<String, String>()
+
+neoForge {
+    version = config.neo_version
 
     // the mappings can be changed at any time, and must be in the following format.
     // snapshot_YYYYMMDD   snapshot are built nightly.
     // stable_#            stables are built at the discretion of the MCP team.
     // Use non-default mappings at your own risk. they may not always work.
     // simply re-run your setup task after changing the mappings to update your workspace.
-    mappings = config.mappings_version
-    // makeObfSourceJar = false // an Srg named sources jar is made by default. uncomment this to disable.
-
-    def addVersionDetails = !Boolean.getBoolean("release")
-
-    // Git versioning stuffs
-    if (grgit != null) {
-        String gitDir;
-        if (rootProject == project) {
-            gitDir = "$projectDir";
-        } else {
-            File dotGit = project.file(".git");
-            if (dotGit.isDirectory()) {
-                gitDir = dotGit;
-            } else {
-                gitDir = rootProject.file(".git/modules/BuildCraft").toString()
-            }
-        }
-        def repo = grgit.open(dir: gitDir)
-        replace "\${git_commit_hash}", repo.head().id
-        // This is very ugly: we need 7(!) \ to produce a single \ in the final one. 
-        replace "\${git_commit_msg}", repo.head().fullMessage.replace("\"", "\\\\\\\"").split("\n")[0]
-        replace "\${git_commit_author}", repo.head().author.name
-        replace "\${git_branch}", repo.branch.current().getName()
-        if (addVersionDetails) {
-            // Always use the compat commit for the version.
-            project.version += "-" + grgit.open(dir: project.rootDir).head().id.toString().substring(0, 12)
-        }
-    } else {
-        if (addVersionDetails) {
-            project.version += "-SNAPSHOT"
-        }
+    // NOTE: MCP mappings no longer exist. NeoForge uses Mojang's official names, and Parchment adds parameter names
+    // and javadoc on top: mappings_version is now a Parchment version (e.g. 2024.11.17).
+    parchment {
+        minecraftVersion = config.mc_version
+        mappingsVersion = config.mappings_version
     }
-
-    // replacing stuff in the source
-    replace "\$version", project.version
-    replace "\${mcversion}", version
-    // Replace @Mod.acceptedMinecraftVersions specially as it has to be a valid version in a dev environment :/
-    replace "(gradle_replace_mcversion,)", "[" + version + "]"
-    replace "(gradle_replace_forgeversion,)", "[" + config.forge_version + ",)"
+    // makeObfSourceJar = false // an Srg named sources jar is made by default. uncomment this to disable.
 }
+
+def addVersionDetails = !Boolean.getBoolean("release")
+
+// Git versioning stuffs
+String gitDir;
+if (rootProject == project) {
+    gitDir = "$projectDir";
+} else {
+    File dotGit = project.file(".git");
+    if (dotGit.isDirectory()) {
+        gitDir = dotGit;
+    } else {
+        gitDir = rootProject.file(".git/modules/BuildCraft").toString()
+    }
+}
+def repo = null
+def compatRepo = null
+try {
+    repo = org.ajoberstar.grgit.Grgit.open(dir: gitDir)
+    compatRepo = org.ajoberstar.grgit.Grgit.open(dir: project.rootDir)
+} catch (Exception ignored) {
+    // Not a git checkout (e.g. a source download): fall back to -SNAPSHOT below
+}
+if (repo != null) {
+    sourceReplacements["\${git_commit_hash}"] = repo.head().id.toString()
+    // This is very ugly: we need 7(!) \ to produce a single \ in the final one.
+    // NOTE: ForgeGradle treated the replacement as a regex replacement; the replacement below is literal, so only
+    // 3 \ (giving \") are needed now.
+    sourceReplacements["\${git_commit_msg}"] = repo.head().fullMessage.replace("\"", "\\\"").split("\n")[0]
+    sourceReplacements["\${git_commit_author}"] = repo.head().author.name.toString()
+    sourceReplacements["\${git_branch}"] = repo.branch.current().getName().toString()
+    if (addVersionDetails) {
+        // Always use the compat commit for the version.
+        project.version += "-" + compatRepo.head().id.toString().substring(0, 12)
+    }
+} else {
+    if (addVersionDetails) {
+        project.version += "-SNAPSHOT"
+    }
+}
+
+// replacing stuff in the source
+sourceReplacements["\$version"] = project.version.toString()
+sourceReplacements["\${mcversion}"] = config.mc_version.toString()
+// Replace @Mod.acceptedMinecraftVersions specially as it has to be a valid version in a dev environment :/
+sourceReplacements["(gradle_replace_mcversion,)"] = "[" + config.mc_version + "]"
+sourceReplacements["(gradle_replace_forgeversion,)"] = "[" + config.neo_version + ",)"
 
 task printVersion {
     description = "Prints out the actual version used. Useful for testing the buildscript. (Add -Drelease=true to force this to the version specified in build.properties)"
@@ -168,10 +179,28 @@ sourceSets {
     }
 }
 
+// ForgeGradle automatically gave every source set Minecraft, and made main depend on api: ModDevGradle needs telling.
+neoForge {
+    addModdingDependenciesTo(sourceSets.api)
+    addModdingDependenciesTo(sourceSets.test)
+
+    mods {
+        "buildcraft" {
+            sourceSet(sourceSets.main)
+            sourceSet(sourceSets.api)
+        }
+    }
+}
+
+dependencies {
+    implementation sourceSets.api.output
+}
+
 if (gradle.startParameter.taskNames.contains("checkstyle")) {
     checkstyle {
         configFile = file("guidelines/buildcraft.checkstyle")
-        toolVersion = "7.2"
+        // NOTE: 7.2 can't parse Java 21 syntax (records, pattern matching), so this is now a current release
+        toolVersion = "10.12.5"
     }
 
     task checkstyle {}
@@ -191,35 +220,76 @@ eclipseClasspath.dependsOn setupSubProjects
 ideaModule.dependsOn setupSubProjects
 compileJava.dependsOn setupSubProjects
 
-runClient.jvmArgs += "-Dbuildcraft.dev=true"
-for (String s :"-XX:+UseG1GC -Xmx2G -Xms2G -Dsun.rmi.dgc.server.gcInterval=2147483646 -XX:+UnlockExperimentalVMOptions -XX:G1NewSizePercent=20 -XX:G1ReservePercent=20 -XX:MaxGCPauseMillis=50 -XX:G1HeapRegionSize=32M".split(" ")) {
-    runClient.jvmArgs += s
+// --------------------
+// source token replacement (replaces ForgeGradle's minecraft { replace ... })
+// -------------------
+
+for (String setName : ["main", "api"]) {
+    def sourceSet = sourceSets[setName]
+    def replacedDir = layout.buildDirectory.dir("replacedSrc/" + setName).get().asFile
+    def replaceTask = tasks.register("replace" + setName.capitalize() + "SourceTokens", Sync) {
+        dependsOn setupSubProjects
+        from sourceSet.java.srcDirs
+        into replacedDir
+        inputs.property "sourceReplacements", sourceReplacements
+        filter { String line ->
+            String result = line
+            sourceReplacements.each { key, value -> result = result.replace(key, value) }
+            return result
+        }
+    }
+    tasks.named(sourceSet.compileJavaTaskName, JavaCompile) {
+        dependsOn replaceTask
+        source = fileTree(replacedDir)
+    }
+}
+
+neoForge {
+    runs {
+        client {
+            client()
+            gameDirectory = project.file("run")
+            systemProperty "buildcraft.dev", "true"
+            for (String s :"-XX:+UseG1GC -Xmx2G -Xms2G -Dsun.rmi.dgc.server.gcInterval=2147483646 -XX:+UnlockExperimentalVMOptions -XX:G1NewSizePercent=20 -XX:G1ReservePercent=20 -XX:MaxGCPauseMillis=50 -XX:G1HeapRegionSize=32M".split(" ")) {
+                jvmArgument s
+            }
+        }
+        server {
+            server()
+            gameDirectory = project.file("run")
+        }
+    }
 }
 
 // Obfuscated Jar location
-ext.jarFile = zipTree(jar.archivePath)
+// NOTE: NeoForge 1.21.1 runs on Mojang names, so there is no reobfuscation any more: the normal jar is the final jar.
+ext.jarFile = zipTree(jar.archiveFile)
 
 // Add API dir to the IDEA module
 idea.module.sourceDirs += sourceSets.api.java.srcDirs
 
 processResources
-{
-    // replace stuff in mcmod.info, nothing else
-    from(sourceSets.main.resources.srcDirs) {
-        include 'mcmod.info'
-                
-        // replace version and mcversion
-        // ${version}   and    ${mcversion}    are the exact strings being replaced
-        expand "version":project.version, "mcversion":project.minecraft.version
-    }
+        {
+            inputs.property "version", project.version
+            inputs.property "mcversion", config.mc_version
 
-    // copy everything else, that's not the mcmod.info
-    from(sourceSets.main.resources.srcDirs) {
-        exclude 'mcmod.info'
-        exclude 'pack.mcmeta'
-        exclude 'pack.png'
-    }
-}
+            // replace stuff in mcmod.info, nothing else
+            filesMatching('mcmod.info') {
+                // replace version and mcversion
+                // ${version}   and    ${mcversion}    are the exact strings being replaced
+                expand "version":project.version, "mcversion":config.mc_version
+            }
+
+            // copy everything else, that's not the mcmod.info
+            exclude 'pack.mcmeta'
+            exclude 'pack.png'
+
+            // NeoForge reads META-INF/neoforge.mods.toml rather than mcmod.info, so include the one generated from mcmod.info
+            dependsOn "writeModInfos"
+            from(createMCModInfo("main").parentFile) {
+                include 'META-INF/neoforge.mods.toml'
+            }
+        }
 
 compileJava {
     options.compilerArgs << "-Xmaxerrs" << "2000"
@@ -246,6 +316,22 @@ def createMCModInfo(String taskName)
     return new File("$projectDir/build/processing/" + taskName + "/mcmod.info")
 }
 
+/** The NeoForge equivalent of mcmod.info, written next to it (as META-INF/neoforge.mods.toml). */
+def createModsToml(String taskName)
+{
+    return new File(createMCModInfo(taskName).parentFile, "META-INF/neoforge.mods.toml")
+}
+
+def tomlString(Object value)
+{
+    return groovy.json.JsonOutput.toJson(value == null ? "" : value.toString())
+}
+
+def fillModInfo(Object value)
+{
+    return value.toString().replace("\$version", project.version.toString()).replace("\${mcversion}", project.config.mc_version.toString())
+}
+
 def writeMCModInfo(String taskName, int... ids)
 {
     File temp = createMCModInfo(taskName)
@@ -259,8 +345,62 @@ def writeMCModInfo(String taskName, int... ids)
     }
     String prettyPrinted = groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(elements))
     prettyPrinted = prettyPrinted.replace("\$version", project.version)
-    prettyPrinted = prettyPrinted.replace("\${mcversion}", project.minecraft.version)
+    prettyPrinted = prettyPrinted.replace("\${mcversion}", project.config.mc_version)
     temp.write(prettyPrinted)
+
+    // Also write the same mods out as a neoforge.mods.toml, which is what NeoForge actually loads
+    File toml = createModsToml(taskName)
+    toml.parentFile.mkdirs()
+    StringBuilder out = new StringBuilder()
+    out << "# Generated by the writeModInfos task from buildcraft_resources/mcmod.info - do not edit\n"
+    out << "modLoader=\"javafml\"\n"
+    out << "loaderVersion=" << tomlString(project.config.loader_version ?: "[4,)") << "\n"
+    out << "license=" << tomlString(project.config.mod_license ?: "MPL-2.0") << "\n"
+    for (int id : ids) {
+        def info = ext.mcModInfo[id]
+        String modId = info.modid
+        out << "\n[[mods]]\n"
+        out << "modId=" << tomlString(modId) << "\n"
+        out << "version=" << tomlString(project.version) << "\n"
+        out << "displayName=" << tomlString(fillModInfo(info.name ?: modId)) << "\n"
+        if (info.description) out << "description=" << tomlString(fillModInfo(info.description)) << "\n"
+        if (info.authorList) out << "authors=" << tomlString(info.authorList.join(", ")) << "\n"
+        if (info.credits) out << "credits=" << tomlString(fillModInfo(info.credits)) << "\n"
+        if (info.url) out << "displayURL=" << tomlString(info.url) << "\n"
+        if (info.logoFile) out << "logoFile=" << tomlString(info.logoFile) << "\n"
+
+        out << "\n[[dependencies.${modId}]]\n"
+        out << "modId=\"neoforge\"\ntype=\"required\"\nversionRange=" << tomlString("[" + project.config.neo_version + ",)") << "\nordering=\"NONE\"\nside=\"BOTH\"\n"
+        out << "\n[[dependencies.${modId}]]\n"
+        out << "modId=\"minecraft\"\ntype=\"required\"\nversionRange=" << tomlString("[" + project.config.mc_version + "]") << "\nordering=\"NONE\"\nside=\"BOTH\"\n"
+
+        // mcmod.info "requiredMods" are required, "dependencies" must load first. Both use "modid" or "modid@range".
+        Map<String, String> ranges = new LinkedHashMap<>()
+        Set<String> required = new HashSet<>()
+        Set<String> after = new HashSet<>()
+        for (String dep : (info.requiredMods ?: [])) {
+            String[] parts = dep.split("@", 2)
+            ranges.putIfAbsent(parts[0], parts.length > 1 ? parts[1] : "*")
+            required.add(parts[0])
+        }
+        for (String dep : (info.dependencies ?: [])) {
+            String[] parts = dep.split("@", 2)
+            ranges.putIfAbsent(parts[0], parts.length > 1 ? parts[1] : "*")
+            after.add(parts[0])
+        }
+        ranges.each { String depId, String range ->
+            if (depId.equalsIgnoreCase("forge") || depId.equalsIgnoreCase("fml") || depId == "minecraft") {
+                return // replaced by the neoforge and minecraft dependencies above
+            }
+            out << "\n[[dependencies.${modId}]]\n"
+            out << "modId=" << tomlString(depId) << "\n"
+            out << "type=" << tomlString(required.contains(depId) ? "required" : "optional") << "\n"
+            out << "versionRange=" << tomlString(fillModInfo(range)) << "\n"
+            out << "ordering=" << tomlString(after.contains(depId) ? "AFTER" : "NONE") << "\n"
+            out << "side=\"BOTH\"\n"
+        }
+    }
+    toml.write(out.toString())
     return temp
 }
 
@@ -280,9 +420,16 @@ def modulesDir = new File(libsDir, "modules")
 def modulesDirSrc = new File(modulesDir, "src")
 
 // forge (or gradle?) creates a special sourceJar which has been processed
+// NOTE: ModDevGradle doesn't, so this recreates it: the main sources after token replacement, plus resources.
+task sourceJar(type: Jar, dependsOn: "replaceMainSourceTokens") {
+    archiveClassifier = "sources"
+    from layout.buildDirectory.dir("replacedSrc/main")
+    from sourceSets.main.resources
+}
+
 // This task unzips that created jar, so that partial source jars can be created.
 task unzipSourceJar(type: Copy, dependsOn: sourceJar) {
-    from (zipTree(sourceJar.archivePath)) {
+    from (zipTree(sourceJar.archiveFile)) {
         include "**"
     }
     into unzippedSourceJar
@@ -295,19 +442,22 @@ javadoc {
 
 // add a javadoc jar
 task javadocJar(type: Jar, dependsOn: javadoc) {
-    destinationDir = libsDir
-    appendix = "main"
-    classifier = 'javadoc'
-    from '$projectDir/build/docs/javadoc'
+    destinationDirectory = libsDir
+    archiveAppendix = "main"
+    archiveClassifier = 'javadoc'
+    // NOTE: this used to be '$projectDir/build/docs/javadoc' in single quotes, which Groovy doesn't expand, so the jar
+    // was empty. It now packages the generated javadoc.
+    from javadoc.destinationDir
 }
 
 // because the normal output has been made to be obfuscated
+// NOTE: not true any more (see "Obfuscated Jar location" above), but the -dev jar is still built for anyone using it.
 task deobfJar(type: Jar) {
-    destinationDir = libsDir
-    appendix = "main"
+    destinationDirectory = libsDir
+    archiveAppendix = "main"
     from sourceSets.main.output
     from sourceSets.api.output
-    classifier = 'dev'
+    archiveClassifier = 'dev'
 }
 
 task writeModInfos() {
@@ -321,12 +471,14 @@ task writeModInfos() {
         writeMCModInfo("silicon", 5)
         writeMCModInfo("transport", 6)
         writeMCModInfo("robotics", 7)
+        // Every mod, for the main jar and the dev environment
+        writeMCModInfo("main", (0..<mcModInfo.size()) as int[])
     }
 }
 
-task apiJar(type: Jar, dependsOn: [reobfJar, writeModInfos]) {
-    destinationDir = modulesDir
-    appendix = "api"
+task apiJar(type: Jar, dependsOn: [jar, writeModInfos]) {
+    destinationDirectory = modulesDir
+    archiveAppendix = "api"
 
     from(project.ext.jarFile) {
         includes.addAll(["buildcraft/api/**"])
@@ -334,15 +486,15 @@ task apiJar(type: Jar, dependsOn: [reobfJar, writeModInfos]) {
 }
 
 task apiSrcJar(type: Jar, dependsOn: [build, unzipSourceJar]) {
-    destinationDir = modulesDirSrc
-    appendix = "api"
-    classifier = 'sources'
+    destinationDirectory = modulesDirSrc
+    archiveAppendix = "api"
+    archiveClassifier = 'sources'
     from sourceSets.api.allSource
 }
 
-task libJar(type: Jar, dependsOn: [reobfJar, writeModInfos]) {
-    destinationDir = modulesDir
-    appendix = "lib"
+task libJar(type: Jar, dependsOn: [jar, writeModInfos]) {
+    destinationDirectory = modulesDir
+    archiveAppendix = "lib"
 
     from(createMCModInfo("lib").parentFile)
     from(project.ext.jarFile) {
@@ -351,9 +503,9 @@ task libJar(type: Jar, dependsOn: [reobfJar, writeModInfos]) {
 }
 
 task libSrcJar(type: Jar, dependsOn: [build, unzipSourceJar]) {
-    destinationDir = modulesDirSrc
-    appendix = "lib"
-    classifier = "sources"
+    destinationDirectory = modulesDirSrc
+    archiveAppendix = "lib"
+    archiveClassifier = "sources"
 
     from sourceSets.api.allSource
     from (unzippedSourceJar) {
@@ -361,9 +513,9 @@ task libSrcJar(type: Jar, dependsOn: [build, unzipSourceJar]) {
     }
 }
 
-task coreJar(type: Jar, dependsOn: [reobfJar, writeModInfos]) {
-    destinationDir = modulesDir
-    appendix = "core"
+task coreJar(type: Jar, dependsOn: [jar, writeModInfos]) {
+    destinationDirectory = modulesDir
+    archiveAppendix = "core"
 
     from(createMCModInfo("core").parentFile)
     from(project.ext.jarFile) {
@@ -372,9 +524,9 @@ task coreJar(type: Jar, dependsOn: [reobfJar, writeModInfos]) {
 }
 
 for (String module : ["builders", "energy", "factory", "silicon", "transport", "robotics"]) {
-    task (module + "Jar", type: Jar, dependsOn: [reobfJar, writeModInfos]) {
-        destinationDir = modulesDir
-        appendix = module
+    task (module + "Jar", type: Jar, dependsOn: [jar, writeModInfos]) {
+        destinationDirectory = modulesDir
+        archiveAppendix = module
 
         from(createMCModInfo(module).parentFile)
         from(project.ext.jarFile) {
@@ -383,19 +535,19 @@ for (String module : ["builders", "energy", "factory", "silicon", "transport", "
     }
 }
 
-task mainJar(type: Jar, dependsOn:reobfJar) {
-    destinationDir = libsDir
-    appendix = "main"
+task mainJar(type: Jar, dependsOn:jar) {
+    destinationDirectory = libsDir
+    archiveAppendix = "main"
 
     from(project.ext.jarFile) {
         includes.addAll("**")
     }
 }
 
-task mainSrcJar(type: Jar, dependsOn:[reobfJar, unzipSourceJar]) {
-    destinationDir = libsDir
-    appendix = "main"
-    classifier = "sources"
+task mainSrcJar(type: Jar, dependsOn:[jar, unzipSourceJar]) {
+    destinationDirectory = libsDir
+    archiveAppendix = "main"
+    archiveClassifier = "sources"
 
     from sourceSets.api.allSource
     from (unzippedSourceJar) {
@@ -406,17 +558,18 @@ task mainSrcJar(type: Jar, dependsOn:[reobfJar, unzipSourceJar]) {
 // Configure BC compat
 if (rootProject != project) {
     rootProject.allJar.
-        from (project.ext.jarFile) {
-            includes.addAll("**")
-            exclude("mcmod.info")
-        }
+            from (project.ext.jarFile) {
+                includes.addAll("**")
+                exclude("mcmod.info")
+                exclude("META-INF/neoforge.mods.toml")
+            }
     rootProject.allJar.dependsOn(mainJar)
 
     rootProject.allSrcJar.
-        from (unzippedSourceJar) {
-            includes.add("**")
-            exclude("mcmod.info")
-        }
+            from (unzippedSourceJar) {
+                includes.add("**")
+                exclude("mcmod.info")
+            }
     rootProject.allJar.dependsOn(unzipSourceJar)
 }
 
@@ -467,12 +620,12 @@ def sftp(String subPath, Closure antFileset = {}) {
         taskdef(name: 'scp', classname: 'org.apache.tools.ant.taskdefs.optional.ssh.Scp',
                 classpath: configurations.sshAntTask.asPath)
         Map sftpArgs = [
-                               verbose : 'yes',
-                               todir : priv.username + "@" + priv.host + ":" + priv.remotedir + version + "/" + subPath,
-                               port: priv.port,
-                               password: priv.password,
-                               sftp: true,
-                               trust: 'yes'
+                verbose : 'yes',
+                todir : priv.username + "@" + priv.host + ":" + priv.remotedir + version + "/" + subPath,
+                port: priv.port,
+                password: priv.password,
+                sftp: true,
+                trust: 'yes'
         ]
         delegate.scp(sftpArgs) {
             antFileset.delegate = delegate
@@ -484,49 +637,49 @@ def sftp(String subPath, Closure antFileset = {}) {
 publishing {
     repositories {
         maven {
-            url System.getenv("MAVEN_DIR") ?: "$projectDir/build/maven"
+            url = System.getenv("MAVEN_DIR") ?: "$projectDir/build/maven"
         }
     }
     publications {
         pub_apiJar(MavenPublication) {
-            groupId "com.mod-buildcraft"
-            artifactId "buildcraft-api"
-            version project.version
+            groupId = "com.mod-buildcraft"
+            artifactId = "buildcraft-api"
+            version = project.version
 
             artifact apiJar
         }
         pub_apiSrcJar(MavenPublication) {
-            groupId "com.mod-buildcraft"
-            artifactId "buildcraft-api"
-            version project.version
+            groupId = "com.mod-buildcraft"
+            artifactId = "buildcraft-api"
+            version = project.version
 
             artifact apiSrcJar
         }
         pub_libJar(MavenPublication) {
-            groupId "com.mod-buildcraft"
-            artifactId "buildcraft-lib"
-            version project.version
+            groupId = "com.mod-buildcraft"
+            artifactId = "buildcraft-lib"
+            version = project.version
 
             artifact libJar
         }
         pub_libSrcJar(MavenPublication) {
-            groupId "com.mod-buildcraft"
-            artifactId "buildcraft-lib"
-            version project.version
+            groupId = "com.mod-buildcraft"
+            artifactId = "buildcraft-lib"
+            version = project.version
 
             artifact libSrcJar
         }
         pub_mainJar(MavenPublication) {
-            groupId "com.mod-buildcraft"
-            artifactId "buildcraft-main"
-            version project.version
+            groupId = "com.mod-buildcraft"
+            artifactId = "buildcraft-main"
+            version = project.version
 
             artifact mainJar
         }
         pub_mainSrcJar(MavenPublication) {
-            groupId "com.mod-buildcraft"
-            artifactId "buildcraft-main"
-            version project.version
+            groupId = "com.mod-buildcraft"
+            artifactId = "buildcraft-main"
+            version = project.version
 
             artifact mainSrcJar
         }
@@ -549,12 +702,11 @@ task upload(dependsOn: build) {
 if (ext.priv == null)
     upload.enabled = false
 
-uploadArchives {
+// NOTE: uploadArchives came from the 'maven' plugin, which was removed in Gradle 7. It now publishes everything above
+// to the local maven repository (~/.m2) through maven-publish instead.
+task uploadArchives {
     // make sure this happens after reobfuscation
     //dependsOn "reobf"
 
-    repositories {
-        add project.repositories.mavenLocal()
-    }
+    dependsOn "publishToMavenLocal"
 }
-

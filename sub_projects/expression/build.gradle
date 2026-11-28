@@ -1,5 +1,5 @@
-apply plugin: 'java'
-apply plugin: 'maven'
+apply plugin: 'java-library'
+// apply plugin: 'maven' // removed in Gradle 7: maven-publish (below) replaces it
 apply plugin: 'maven-publish'
 apply plugin: 'eclipse'
 apply plugin: 'idea'
@@ -9,15 +9,19 @@ repositories {
 }
 
 dependencies {
-    compile "com.google.code.findbugs:jsr305:3.0.1"
-    testCompile "junit:junit:4.12"
+    api "com.google.code.findbugs:jsr305:3.0.1"
+    testImplementation "junit:junit:4.12"
 }
 
 group = "com.mod-buildcraft"
-archivesBaseName = "buildcraft-libexpression"
+base {
+    archivesName = "buildcraft-libexpression"
+}
 
-sourceCompatibility = JavaVersion.VERSION_1_8
-targetCompatibility = JavaVersion.VERSION_1_8
+// Matches the main BuildCraft build (Minecraft 1.21.1 / NeoForge requires Java 21)
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(21)
+}
 
 sourceSets {
     main {
@@ -45,7 +49,7 @@ sourceSets {
 }
 
 task srcJar (type:Jar) {
-    classifier = "sources"
+    archiveClassifier = "sources"
     from sourceSets.main.allSource
 }
 
@@ -59,7 +63,7 @@ task removeOldAutoGen {
 
 task generateSources(type: JavaExec, dependsOn: removeOldAutoGen) {
     classpath sourceSets.generator.runtimeClasspath
-    main = "buildcraft.meta.generate.AutoGenerator"
+    mainClass = "buildcraft.meta.generate.AutoGenerator"
     args '-out', 'src/autogen/java', '-run', '-quiet'
 }
 
@@ -70,25 +74,23 @@ compileJava.dependsOn generateSources
 publishing {
     repositories {
         maven {
-            url System.getenv("MAVEN_DIR") ?: "build/maven"
+            url = System.getenv("MAVEN_DIR") ?: "build/maven"
         }
     }
     publications {
         pub_main(MavenPublication) {
-            groupId "com.mod-buildcraft"
-            artifactId "buildcraft-libexpression"
-            version project.version
+            groupId = "com.mod-buildcraft"
+            artifactId = "buildcraft-libexpression"
+            version = project.version
 
             artifact jar
         }
         pub_mainSrcJar(MavenPublication) {
-            groupId "com.mod-buildcraft"
-            artifactId "buildcraft-libexpression"
-            version project.version
+            groupId = "com.mod-buildcraft"
+            artifactId = "buildcraft-libexpression"
+            version = project.version
 
             artifact srcJar
         }
     }
 }
-
-
